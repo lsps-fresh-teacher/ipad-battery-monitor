@@ -4,6 +4,9 @@
   const DONE_KEY = 'ipadBatt.done.v1';
   const PREF_KEY = 'ipadBatt.pref.v1';
   const REFRESH_MS = 5 * 60 * 1000;
+  // 每 30 分鐘抓一次；保留排程與發布延遲空間，超過 70 分鐘才提醒「可能延遲」
+  const STALE_DATA_MIN = 70;
+  const APP_VERSION = '1.4.5'; // 改版時同步改 sw.js、version.json、index.html 的 ?v=
   const FLAG = {
     critical: { t: '電量危險', c: 'var(--crit)' },
     low: { t: '電量偏低', c: 'var(--low)' },
@@ -40,10 +43,18 @@
     if (!iso) return '—';
     return new Date(iso).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
   }
-  const where = (d) => d.kind === 'other' ? d.name : `${d.cartLabel}${d.slot != null ? ` ${String(d.slot).padStart(2, '0')} 號` : ''}`;
+  // 格號：名稱最後是「數字-數字」時（例：TEA-1-30）顯示 1-30，避免幾台都顯示成 30 分不出來
+  const slotNo = (d) => {
+    if (d.slot == null) return '—';
+    const m = /(?:^|[-_])(\d+)[-_](\d+)$/.exec(d.name || '');
+    return m && Number(m[2]) === d.slot ? `${Number(m[1])}-${String(d.slot).padStart(2, '0')}` : String(d.slot).padStart(2, '0');
+  };
+  const where = (d) => d.kind === 'other' ? d.name : `${d.cartLabel}${d.slot != null ? ` ${slotNo(d)} 號` : ''}`;
   const doneKey = (d) => `${d.id}@${d.reportedAt}`;
   const isDone = (d) => !!done[doneKey(d)];
-  const batt = (d) => `<span class="batt" style="--c:${color(d)};--p:${d.battery ?? 0}"><span>${d.battery ?? '?'}%</span></span>`;
+  // 待檢查卡片：電量還夠、只是半夜沒充飽的，改用紫色（跟「半夜沒充飽」標籤同色），避免綠色被誤會成沒問題
+  const todoColor = (d) => (color(d) === 'var(--ok)' && d.flags.includes('night') ? 'var(--night)' : color(d));
+  const batt = (d, c = color(d)) => `<span class="batt" style="--c:${c};--p:${d.battery ?? 0}"><span>${d.battery ?? '?'}%</span></span>`;
   const tags = (d) => d.flags.filter((f) => FLAG[f]).map((f) => `<span class="tag" style="--t:${FLAG[f].c}">${FLAG[f].t}</span>`).join('');
 
   function toast(msg) {
@@ -81,8 +92,8 @@
 
   function renderStatus() {
     const age = (Date.now() - Date.parse(data.generatedAt)) / 60000;
-    $('#status').className = 'status ' + (age < 45 ? 'fresh' : 'old');
-    $('#statusText').textContent = `資料更新於 ${when(data.generatedAt)}（${ago(data.generatedAt)}）${data.inventoryCommandAt ? `・${ago(data.inventoryCommandAt)}已請平板回報` : ''}${age >= 45 ? '・自動更新可能延遲' : ''}`;
+    $('#status').className = 'status ' + (age < STALE_DATA_MIN ? 'fresh' : 'old');
+    $('#statusText').textContent = `資料更新於 ${when(data.generatedAt)}（${ago(data.generatedAt)}）${data.inventoryCommandAt ? `・${ago(data.inventoryCommandAt)}已請平板回報` : ''}${age >= STALE_DATA_MIN ? '・自動更新可能延遲' : ''}`;
   }
 
   function todoItems() {
@@ -113,8 +124,8 @@
     let items = todoItems();
     if (pref.hideDone) items = items.filter((d) => !isDone(d));
     $('#todoList').innerHTML = items.length ? items.map((d) => `
-      <div class="todo ${isDone(d) ? 'done' : ''}" style="--c:${color(d)}">
-        ${batt(d)}
+      <div class="todo ${isDone(d) ? 'done' : ''}" style="--c:${todoColor(d)}">
+        ${batt(d, todoColor(d))}
         <button class="open" data-id="${d.id}" type="button">
           <div class="where">${esc(where(d))}</div>
           <div class="meta">${esc(d.name)}・${ago(d.reportedAt)}回報${d.trend != null && d.trend !== 0 ? `・比上次${d.trend > 0 ? '多' : '少'} ${Math.abs(d.trend)}%` : ''}</div>
@@ -140,14 +151,22 @@
         <span class="sum">${list.length} 台${bad ? `・<b>${bad} 台要注意</b>` : '・正常'}${stale ? `・${stale} 台沒回報` : ''}</span></div>
         <div class="slots">${list.map((d) => `<button class="slot ${d.flags.includes('stale') ? 'stale' : ''} ${!d.flags.includes('stale') && d.flags.some((f) => PROBLEM.includes(f)) ? 'flag' : ''}"
           style="--c:${color(d)};--p:${d.battery ?? 0};--o:${d.flags.includes('night') || d.flags.includes('persist') ? 'var(--night)' : color(d)}" data-id="${d.id}" type="button" title="${esc(d.name)}：${d.battery ?? '?'}%（${ago(d.reportedAt)}回報）">
-          <span class="n">${d.slot != null ? String(d.slot).padStart(2, '0') : '—'}</span><span class="v">${d.battery ?? '?'}</span></button>`).join('')}</div></div>`;
+          <span class="n">${slotNo(d)}</span><span class="v">${d.battery ?? '?'}</span></button>`).join('')}</div></div>`;
     }).join('');
   }
 
   function renderStale() {
-    const list = data.devices.filter((d) => d.flags.includes('stale')).sort((a, b) => Date.parse(a.reportedAt || 0) - Date.parse(b.reportedAt || 0));
-    $('#staleList').innerHTML = list.length ? list.map((d) => `<button class="stale-item" data-id="${d.id}" type="button">${esc(where(d))}<small>${d.battery ?? '?'}%・${ago(d.reportedAt)}</small></button>`).join('')
-      : `<div class="empty">全部平板 ${staleDays()} 天內都有回報 👍</div>`;
+    const all = data.devices.filter((d) => d.flags.includes('stale'));
+    if (!all.length) { $('#staleList').innerHTML = `<div class="empty">全部平板 ${staleDays()} 天內都有回報 👍</div>`; return; }
+    // 跟充電車總覽一樣依車分組（照 config.json 的車子順序），車內依格號排
+    $('#staleList').innerHTML = cartGroups().map(([label, list]) => {
+      const st = list.filter((d) => d.flags.includes('stale'));
+      if (!st.length) return '';
+      const items = st.map((d) => `<button class="stale-item" data-id="${d.id}" type="button" title="${esc(d.name)}">${d.kind === 'other' ? esc(d.name) : `${slotNo(d)} 號`}<small>${d.battery ?? '?'}%・${ago(d.reportedAt)}</small></button>`).join('');
+      return `<div class="cart stale-cart"><div class="cart-head"><h3>${esc(label)}</h3>
+        <span class="sum">${st.length} 台沒回報・共 ${list.length} 台</span></div>
+        <div class="stale-items">${items}</div></div>`;
+    }).join('');
   }
 
   function chart(hist) {
@@ -222,8 +241,148 @@
     try { await navigator.clipboard.writeText(text); toast(`已複製 ${items.length} 台的清單，可以貼到 LINE`); } catch { toast('複製失敗，請手動選取'); }
   });
 
+  // ── 列印巡車單 ──────────────────────────────────────────
+  // 黑白印表機也看得懂：除了顏色，每格再用一個字標問題（危／低／夜／續／久）
+  const MARK = { critical: '危', low: '低', night: '夜', persist: '續', stale: '久' };
+  const isProblem = (d) => !d.flags.includes('stale') && d.flags.some((f) => PROBLEM.includes(f));
+  const marks = (d) => (d.flags.includes('stale') ? ['stale'] : d.flags.filter((f) => MARK[f])).map((f) => MARK[f]).join('');
+  const cartIndex = (label) => { const i = (data.carts || []).indexOf(label); return i < 0 ? 999 : i; };
+
+  function cartGroups() {
+    const groups = new Map();
+    for (const d of data.devices) {
+      if (!groups.has(d.cartLabel)) groups.set(d.cartLabel, []);
+      groups.get(d.cartLabel).push(d);
+    }
+    return [...groups.keys()]
+      .sort((a, b) => cartIndex(a) - cartIndex(b))
+      .map((k) => [k, groups.get(k).sort((a, b) => (a.slot ?? 999) - (b.slot ?? 999) || a.name.localeCompare(b.name))]);
+  }
+
+  function buildPrintSheet() {
+    if (!data) return;
+    const th = data.thresholds;
+    const school = (data.school && data.school.shortName) || '';
+    const now = new Date().toLocaleString('zh-TW', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const todo = data.devices.filter((d) => d.kind === 'student' && isProblem(d))
+      .sort((a, b) => cartIndex(a.cartLabel) - cartIndex(b.cartLabel) || (a.slot ?? 999) - (b.slot ?? 999));
+    const legend = `<div class="ps-legend">
+      <span><i class="ps-ok"></i>${th.low}% 以上</span><span><i class="ps-low"></i>${th.critical}–${th.low - 1}%</span>
+      <span><i class="ps-crit"></i>低於 ${th.critical}%</span><span><i class="ps-stale"></i>${staleDays()} 天以上沒回報</span>
+      <span class="ps-key">粗框＋□＝要檢查　危＝低於 ${th.critical}%　低＝低於 ${th.low}%　夜＝半夜沒充飽　續＝連續低電量　久＝很久沒回報</span></div>`;
+    const rows = todo.map((d) => `<tr>
+      <td class="ps-where">${esc(d.cartLabel)}<b>${slotNo(d)} 號</b></td>
+      <td class="ps-num">${d.battery ?? '?'}%</td>
+      <td>${d.flags.filter((f) => FLAG[f] && f !== 'stale').map((f) => FLAG[f].t).join('、')}</td>
+      <td class="ps-small">${esc(d.name)}<br>${when(d.reportedAt)} 回報</td>
+      <td class="ps-checks">□ 換線後會充　□ 換一格會充<br>□ 平板充電孔　□ 其他：＿＿＿＿</td></tr>`).join('');
+    const carts = cartGroups().map(([label, list]) => {
+      const bad = list.filter(isProblem).length;
+      const stale = list.filter((d) => d.flags.includes('stale')).length;
+      const cells = list.map((d) => {
+        let cls;
+        if (d.flags.includes('stale')) cls = 'stale';
+        else if (d.flags.includes('critical')) cls = 'crit';
+        else if ((d.battery ?? 0) < th.low) cls = 'low';
+        else cls = 'ok';
+        if (isProblem(d)) cls += ' flag';
+        return `<div class="ps-slot ${cls}"><span class="n">${slotNo(d)}</span><span class="v">${d.battery ?? '?'}%</span><span class="m">${marks(d) || '&nbsp;'}</span>${isProblem(d) ? '<span class="box">□</span>' : ''}</div>`;
+      }).join('');
+      return `<section class="ps-cart"><h3>${esc(label)}<small>${list.length} 台${bad ? `・要檢查 ${bad} 台` : '・正常'}${stale ? `・沒回報 ${stale} 台` : ''}</small></h3><div class="ps-grid">${cells}</div></section>`;
+    }).join('');
+    const staleCount = data.devices.filter((d) => d.kind === 'student' && d.flags.includes('stale')).length;
+    $('#printSheet').innerHTML = `
+      <header class="ps-head"><h1>🔌 iPad 充電車巡車單</h1>
+        <p>${esc(school)}・資料時間 ${when(data.generatedAt)}・列印時間 ${now}・學生機要檢查 ${todo.length} 台</p></header>
+      ${legend}
+      <h2>一、今天要去檢查的平板（${todo.length} 台）</h2>
+      ${todo.length ? `<table class="ps-table"><thead><tr><th>車／號碼</th><th>電量</th><th>問題</th><th>裝置名稱／回報時間</th><th>現場檢查結果</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="ps-empty">目前沒有需要檢查的平板 🎉</p>'}
+      ${staleCount ? `<p class="ps-note">另有 ${staleCount} 台學生機 ${staleDays()} 天以上沒回報（可能沒開機、沒連上 Wi-Fi 或不在車上），格子圖中以「久」與虛線框標示，可以順便確認。</p>` : ''}
+      <h2 class="ps-break">二、各充電車格子圖（號碼＝平板編號）</h2>
+      ${legend}
+      <div class="ps-carts">${carts}</div>
+      <p class="ps-foot">印出後電量仍會變動，以現場平板右上角的電量為準；修好的平板當晚充飽後，網頁上的標記會自動消失。</p>`;
+  }
+
+  $('#printSheetBtn').addEventListener('click', () => {
+    if (!data) { toast('資料還在讀取，請稍候再試'); return; }
+    buildPrintSheet();
+    window.print();
+  });
+  window.addEventListener('beforeprint', buildPrintSheet); // 直接按 Ctrl+P 也印巡車單
+
+  // ── 新版本通知 ──────────────────────────────────────────
+  // 用 version.json 當「閘門」：版本號真的不一樣才提示，避免假更新一直跳。
+  const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  const RELOAD_KEY = 'ipadBatt.reloadedFor';
+  let swReg = null;
+  let newVersion = null;
+  let wantReload = false;
+
+  function showUpdate(ver) {
+    newVersion = ver;
+    $('#updateVer').textContent = `v${ver}`;
+    $('#updateBar').hidden = false;
+  }
+
+  async function checkVersion() {
+    try {
+      const res = await fetch(`version.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const { version } = await res.json();
+      if (!version || version === APP_VERSION) {
+        sessionStorage.removeItem(RELOAD_KEY);
+        return;
+      }
+      if (swReg) swReg.update().catch(() => {}); // 順便請瀏覽器去抓新的 Service Worker
+      showUpdate(version);
+    } catch { /* 斷線時略過 */ }
+  }
+
+  function applyUpdate() {
+    $('#updateBar').hidden = true;
+    const waiting = swReg && swReg.waiting;
+    // 同一個版本已經重新整理過還是舊的（網頁快取還沒過期）：改用帶版本號的網址強制拿新頁
+    const already = sessionStorage.getItem(RELOAD_KEY) === newVersion;
+    sessionStorage.setItem(RELOAD_KEY, newVersion || '');
+    if (waiting && !already) {
+      wantReload = true;
+      waiting.postMessage({ type: 'SKIP_WAITING' });
+      setTimeout(() => location.reload(), 3000); // 保險：新 Service Worker 沒接手也照樣重新整理
+    } else if (already) {
+      location.replace(`${location.pathname}?v=${encodeURIComponent(newVersion)}`);
+    } else {
+      location.reload();
+    }
+  }
+
+  $('#updateNow').addEventListener('click', applyUpdate);
+  $('#updateLater').addEventListener('click', () => { $('#updateBar').hidden = true; });
+
+  if ('serviceWorker' in navigator) {
+    if (isLocal) {
+      // 本機開發不用 Service Worker，避免快取擋住修改
+      navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister()));
+    } else {
+      navigator.serviceWorker.addEventListener('controllerchange', () => { if (wantReload) location.reload(); });
+      navigator.serviceWorker.register('sw.js').then((reg) => {
+        swReg = reg;
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            // 已經有舊版在控制畫面、新版裝好在等待 → 再用 version.json 確認真的換版
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) checkVersion();
+          });
+        });
+      }).catch(() => {});
+    }
+  }
+
   fetchData();
+  checkVersion();
   setInterval(fetchData, REFRESH_MS);
+  setInterval(checkVersion, REFRESH_MS);
   setInterval(() => data && renderStatus(), 60 * 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchData(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { fetchData(); checkVersion(); } });
 })();
