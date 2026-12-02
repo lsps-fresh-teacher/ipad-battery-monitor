@@ -7,7 +7,7 @@
   或 JAMF_USER / JAMF_PASSWORD           （沒有用戶端時退而使用帳號密碼）
   GCHAT_WEBHOOK          （選填）Google Chat 聊天室的 Webhook 網址，有新問題時推播
   JAMF_SEND_UPDATE_INVENTORY=1           （選填）請所有平板立刻回報最新電量
-  JAMF_UPDATE_INTERVAL_MIN=60            （選填）上面的指令多久送一次，預設 60 分鐘
+  JAMF_UPDATE_INTERVAL_MIN=30            （選填）上面的指令多久送一次，預設 30 分鐘
 
 學校名稱、分車規則、判斷門檻都在專案根目錄的 config.json，其他學校只要改那個檔。
 
@@ -59,6 +59,7 @@ class Jamf:
     def __init__(self, base: str):
         self.base = base.rstrip("/")
         self.token = None
+        self.kind = None
 
     def _req(self, method, path, headers=None, data=None, timeout=60, raw=False):
         r = urllib.request.Request(self.base + path, method=method, headers=headers or {}, data=data)
@@ -68,19 +69,35 @@ class Jamf:
                 return body
             return json.loads(body) if body else None
 
-    def login(self):
+    def login(self, use_client=True):
         cid, secret = os.environ.get("JAMF_CLIENT_ID"), os.environ.get("JAMF_CLIENT_SECRET")
-        if cid and secret:
+        if use_client and cid and secret:
             data = urllib.parse.urlencode({"client_id": cid, "client_secret": secret,
                                            "grant_type": "client_credentials"}).encode()
             res = self._req("POST", "/api/oauth/token",
                             {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, data)
             self.token, self.kind = res["access_token"], "oauth"
+            log("以 API 用戶端登入 Jamf")
         else:
             user, pw = os.environ["JAMF_USER"], os.environ["JAMF_PASSWORD"]
             basic = base64.b64encode(f"{user}:{pw}".encode()).decode()
             res = self._req("POST", "/api/v1/auth/token", {"Authorization": "Basic " + basic, "Accept": "application/json"})
             self.token, self.kind = res["token"], "basic"
+            log("以帳號密碼登入 Jamf")
+
+    def login_and_fetch(self):
+        """先用 API 用戶端；登入或讀取失敗、而且還有帳號密碼時，自動改用帳號密碼（切換期間不中斷）。"""
+        try:
+            self.login()
+            return self.mobile_devices()
+        except urllib.error.HTTPError as e:
+            tried_client = os.environ.get("JAMF_CLIENT_ID") and os.environ.get("JAMF_CLIENT_SECRET")
+            if not tried_client or self.kind == "basic" or not (os.environ.get("JAMF_USER") and os.environ.get("JAMF_PASSWORD")):
+                raise
+            log("API 用戶端無法讀取平板資料：HTTP", e.code, "，改用帳號密碼")
+            self.token = None
+            self.login(use_client=False)
+            return self.mobile_devices()
 
     def get(self, path):
         return self._req("GET", path, {"Authorization": "Bearer " + self.token, "Accept": "application/json"})
@@ -133,6 +150,27 @@ def is_night(t: dt.datetime):
     return hm >= NIGHT_START or hm < NIGHT_END  # 例如 22:00～06:00 跨過午夜
 
 
+def night_date(t: dt.datetime):
+    """這筆回報屬於哪一晚：跨午夜的時段（例如 22:00～06:00）算到隔天。"""
+    local = t.astimezone(TPE)
+    if NIGHT_START > NIGHT_END and local.timetuple()[3:5] >= NIGHT_START:
+        local += dt.timedelta(days=1)
+    return local.strftime("%Y-%m-%d")
+
+
+def charged_since(hist, since_iso, rise=2):
+    """從某次回報之後，電量有沒有比途中最低點高出 rise% 以上（代表有接上充電）。"""
+    t0 = parse_time(since_iso)
+    low = None
+    for t, b in hist:
+        if parse_time(t) < t0:
+            continue
+        if low is not None and b >= low + rise:
+            return True
+        low = b if low is None else min(low, b)
+    return False
+
+
 def build(devs, prev, now):
     prev_by_id = {str(d["id"]): d for d in prev.get("devices", [])}
     cutoff = now - dt.timedelta(days=HISTORY_DAYS)
@@ -148,11 +186,14 @@ def build(devs, prev, now):
         contact = parse_time(g.get("lastContactDate"))
 
         hist = [list(p) for p in prev_by_id.get(did, {}).get("history", [])]
-        if rep and bat is not None and (not hist or hist[-1][0] != iso(rep)):
+        if rep and bat is not None and all(p[0] != iso(rep) for p in hist):
             hist.append([iso(rep), bat])
-        hist = [p for p in hist if parse_time(p[0]) and parse_time(p[0]) >= cutoff][-HISTORY_MAX:]
+        # 依時間排好：Jamf 偶爾會把「回報時間」倒回比較舊的一筆，不排序的話最新一筆會算錯
+        uniq = {p[0]: p for p in hist if parse_time(p[0]) and parse_time(p[0]) >= cutoff}  # 同一時間只留一筆
+        hist = sorted(uniq.values(), key=lambda p: parse_time(p[0]))[-HISTORY_MAX:]
 
         flags = []
+        night_of = None  # 「半夜沒充飽」是哪一晚（台灣日期），每晚各提醒一次
         age_h = (now - rep).total_seconds() / 3600 if rep else None
         if bat is not None:
             if bat < CRITICAL:
@@ -165,11 +206,13 @@ def build(devs, prev, now):
             # 半夜（預設 00:00–07:30）回報時電量還不到 80% → 很可能整晚沒充到電
             recent_night = [p for p in hist if is_night(parse_time(p[0]))
                             and (now - parse_time(p[0])).total_seconds() < 20 * 3600]
-            # 但之後若已回升到 80% 以上，就代表其實有在充，不必再追
-            if recent_night and recent_night[-1][1] < NIGHT_FULL and hist[-1][1] < NIGHT_FULL:
+            # 但之後若已回升到 80% 以上，或半夜之後電量開始往上升（線重新插好、有在充），就不必再追
+            if recent_night and recent_night[-1][1] < NIGHT_FULL and hist[-1][1] < NIGHT_FULL \
+                    and not charged_since(hist, recent_night[-1][0]):
                 flags.append("night")
+                night_of = night_date(parse_time(recent_night[-1][0]))
             # 跟「至少 2 小時前」的那次回報比：兩次都低於 50%，而且沒有回升
-            # （平板每小時回報一次，只比相鄰兩次的話永遠湊不到 2 小時）
+            # （回報間隔不固定，所以找「至少 2 小時前」的那一筆來比，不只比相鄰兩次）
             if len(hist) >= 2:
                 t2, b2 = parse_time(hist[-1][0]), hist[-1][1]
                 older = [p for p in hist[:-1] if (t2 - parse_time(p[0])).total_seconds() >= 2 * 3600]
@@ -178,14 +221,14 @@ def build(devs, prev, now):
                     if b1 < LOW and b2 < LOW and b2 <= b1 + 2:
                         flags.append("persist")
         trend = None
-        if len(hist) >= 2:
+        if len(hist) >= 2 and rep and hist[-1][0] == iso(rep):
             trend = hist[-1][1] - hist[-2][1]
 
         out.append({
             "id": did, "name": name, "user": user, "cart": cart, "cartLabel": cart_label,
             "kind": kind, "slot": slot, "model": h.get("model") or "", "battery": bat,
             "reportedAt": iso(rep), "contactAt": iso(contact), "trend": trend,
-            "flags": flags, "history": hist,
+            "flags": flags, "nightOf": night_of, "history": hist,
         })
     return out
 
@@ -202,11 +245,20 @@ def summarize(devices):
 ALERT_FLAGS = ("critical", "night", "persist")
 
 
+def alert_tags(d):
+    """這台現在要通知的標記；「半夜沒充飽」帶上是哪一晚，例如 night@2026-11-27。"""
+    tags = {f for f in d["flags"] if f in ALERT_FLAGS and f != "night"}
+    if "night" in d["flags"]:
+        tags.add("night@" + (d.get("nightOf") or ""))
+    return tags
+
+
 def notify(devices, prev, now):
     """同一台平板出現「新的」問題標記才推播。
 
-    alerted 記的是每台「已經通知過的標記」，例如 {"123": "critical,night"}。
+    alerted 記的是每台「已經通知過的標記」，例如 {"123": "critical,night@2026-11-27"}。
     平板每小時回報一次也不會重複通知；某個標記解除後又出現，才會再通知。
+    「半夜沒充飽」每晚各算一次：前一晚通知過、隔天半夜還是沒充飽，會再提醒一次。
     """
     hook = os.environ.get("GCHAT_WEBHOOK")
     by_id = {d["id"]: d for d in devices}
@@ -215,18 +267,20 @@ def notify(devices, prev, now):
         d = by_id.get(k)
         if not d:
             continue
-        cur = {f for f in d["flags"] if f in ALERT_FLAGS}
+        cur = alert_tags(d)
         if re.match(r"\d{4}-", str(v)):
             # 舊格式（記回報時間）：當作現在的標記都通知過了，避免改版後一次重推；
             # 「連續低電量」是這版才修好的判斷，第一次出現仍要通知
             known[k] = cur - {"persist"}
         else:
-            known[k] = set(filter(None, str(v).split(","))) & cur  # 已解除的標記拿掉，之後再出現會再通知
+            old = set(filter(None, str(v).split(",")))
+            if "night" in old:  # 沒有日期的舊寫法：當作這一晚已經通知過
+                old = (old - {"night"}) | {t for t in cur if t.startswith("night@")}
+            known[k] = old & cur  # 已解除的標記拿掉，之後再出現會再通知
     fresh = []
     for d in devices:
-        cur = {f for f in d["flags"] if f in ALERT_FLAGS}
         if (d["kind"] == "student" and d["reportedAt"] and "stale" not in d["flags"]
-                and cur - known.get(d["id"], set())):
+                and alert_tags(d) - known.get(d["id"], set())):
             fresh.append(d)
     if hook and fresh:
         reason = {"critical": "電量危險", "night": "半夜沒充飽", "persist": "連續低電量"}
@@ -242,7 +296,7 @@ def notify(devices, prev, now):
                                          headers={"Content-Type": "application/json; charset=UTF-8"})
             urllib.request.urlopen(req, timeout=20).read()
             for d in fresh:  # 推播成功才記「已通知」，失敗下次會再推
-                known[d["id"]] = known.get(d["id"], set()) | {f for f in d["flags"] if f in ALERT_FLAGS}
+                known[d["id"]] = known.get(d["id"], set()) | alert_tags(d)
             log(f"已推播 {len(fresh)} 台")
         except Exception as e:  # 推播失敗不影響後台更新
             log("推播失敗：", type(e).__name__)
@@ -264,13 +318,12 @@ def main():
     now = dt.datetime.now(UTC)
     jamf = Jamf(os.environ["JAMF_URL"])
     try:
-        jamf.login()
-        devs = jamf.mobile_devices()
+        devs = jamf.login_and_fetch()
         last_cmd = parse_time(prev.get("inventoryCommandAt"))
-        interval = float(os.environ.get("JAMF_UPDATE_INTERVAL_MIN") or 60)
+        interval = float(os.environ.get("JAMF_UPDATE_INTERVAL_MIN") or 30)
         if os.environ.get("JAMF_SEND_UPDATE_INVENTORY") == "1":
-            # 排程每 15 分鐘跑一次，但「請平板回報」只照設定的間隔送（預設每小時一次）；
-            # 留 5 分鐘緩衝，避免 GitHub 排程延遲造成整整跳過一小時
+            # 「請平板回報」照設定的間隔送（預設 30 分鐘；排程每 30 分鐘跑一次，所以每次都會送）；
+            # 留 5 分鐘緩衝，避免排程時間些微提早造成整整跳過一輪
             if last_cmd is None or (now - last_cmd).total_seconds() >= (interval - 5) * 60:
                 ids = ",".join(str(d["mobileDeviceId"]) for d in devs if (d.get("general") or {}).get("managed"))
                 try:
