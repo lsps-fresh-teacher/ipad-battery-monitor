@@ -26,9 +26,9 @@
     { "prefix": "STU-5", "label": "5號車", "kind": "student" },
     { "prefix": "STU-6", "label": "6號車(58)", "kind": "student" },
     { "prefix": "STU-7", "label": "7號車(67)", "kind": "student" },
-    { "prefix": "STU-8", "label": "8號車(Eng)", "kind": "student" },
-    { "prefix": "STU-E", "label": "8號車(Eng)", "kind": "student" },
-    { "prefix": "STU-B", "label": "9號車(Eng)", "kind": "student" },
+    { "prefix": "STU-8", "label": "8號車(Eng1)", "kind": "student" },
+    { "prefix": "STU-E", "label": "8號車(Eng1)", "kind": "student" },
+    { "prefix": "STU-B", "label": "9號車(Eng2)", "kind": "student" },
     { "prefix": "STU-A", "label": "10號車(51)", "kind": "student" },
     { "prefix": "TEA", "label": "老師機", "kind": "teacher" }
   ],
