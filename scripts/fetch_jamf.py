@@ -3,8 +3,8 @@
 只用 Python 標準函式庫（GitHub Actions 不必安裝套件）。
 帳密只從環境變數讀取：
   JAMF_URL               例：https://xxxx.jamfcloud.com
-  JAMF_CLIENT_ID / JAMF_CLIENT_SECRET   （建議：Jamf「API 角色與用戶端」建立的唯讀用戶端）
-  或 JAMF_USER / JAMF_PASSWORD           （沒有用戶端時退而使用帳號密碼）
+  JAMF_USER / JAMF_PASSWORD              學校現有的 Jamf 管理帳號與密碼
+  JAMF_CLIENT_ID / JAMF_CLIENT_SECRET    （相容既有設定，選填）若兩種憑證都設定，程式優先使用用戶端
   GCHAT_WEBHOOK          （選填）Google Chat 聊天室的 Webhook 網址，有新問題時推播
   JAMF_SEND_UPDATE_INVENTORY=1           （選填）請所有平板立刻回報最新電量
   JAMF_UPDATE_INTERVAL_MIN=30            （選填）上面的指令多久送一次，預設 30 分鐘
@@ -27,19 +27,22 @@ import urllib.parse
 import urllib.request
 
 UTC = dt.timezone.utc
-HISTORY_MAX = 80
+HISTORY_MAX = 240          # 每台紀錄的保險上限
+HISTORY_FULL_HOURS = 48    # 最近這段時間的紀錄全部保留（判斷規則只看這段）
+HISTORY_BUCKET_HOURS = 3   # 更舊的紀錄每幾小時留一筆
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_config(path=None):
     """讀 config.json（學校名稱、分車、門檻），並設定下面會用到的全域值。"""
-    global CFG, TPE, LOW, CRITICAL, NIGHT_FULL, STALE_HOURS, HISTORY_DAYS, NIGHT_START, NIGHT_END, CARTS, OTHER
+    global CFG, TPE, LOW, CRITICAL, NIGHT_FULL, STALE_HOURS, SOFT_STALE_HOURS, HISTORY_DAYS, NIGHT_START, NIGHT_END, CARTS, OTHER
     CFG = json.load(open(path or os.path.join(ROOT, "config.json"), encoding="utf-8"))
     th = CFG.get("thresholds", {})
     LOW = th.get("low", 50)                  # 低於這個百分比 → 需要追蹤
     CRITICAL = th.get("critical", 20)        # 低於這個百分比 → 危險
     NIGHT_FULL = th.get("nightFull", 80)     # 半夜還在充電車裡，電量應該要超過這個值
-    STALE_HOURS = th.get("staleHours", 72)   # 超過這麼久沒回報 → 失聯
+    SOFT_STALE_HOURS = th.get("softStaleHours", 72)   # 超過這麼久沒回報電量 → 畫面淡色提醒（還沒到失聯）
+    STALE_HOURS = th.get("staleHours", 120)   # 超過這麼久沒回報（5 天，撐得過週末與連假）→ 失聯
     HISTORY_DAYS = CFG.get("historyDays", 14)
     TPE = dt.timezone(dt.timedelta(hours=CFG.get("utcOffsetHours", 8)))  # 學校所在時區
     hm = lambda s: tuple(int(x) for x in s.split(":"))
@@ -126,8 +129,11 @@ class Jamf:
 def parse_time(s):
     if not s:
         return None
-    m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", s)
-    return dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC) if m else None
+    try:
+        value = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def iso(t):
@@ -135,11 +141,12 @@ def iso(t):
 
 
 def classify(username: str, name: str):
-    key = (username or name or "").upper()
-    for prefix, label, kind in CARTS:
-        if re.search(rf"(^|[-_]){prefix}[-_]", key) or key.startswith(prefix + "-"):
-            m = re.search(r"-(\d+)\s*$", key)
-            return prefix, label, kind, (int(m.group(1)) if m else None)
+    for key in (username, name):
+        key = (key or "").upper()
+        for prefix, label, kind in CARTS:
+            if re.search(rf"(^|[-_]){re.escape(prefix)}[-_]", key):
+                m = re.search(r"-(\d+)\s*$", key)
+                return prefix, label, kind, (int(m.group(1)) if m else None)
     return "OTHER", OTHER, "other", None
 
 
@@ -171,6 +178,21 @@ def charged_since(hist, since_iso, rise=2):
     return False
 
 
+def thin_history(hist):
+    """hist 已依時間排序。每 30 分鐘一筆全留的話幾天就爆量，所以舊紀錄抽樣，才能留滿 14 天。"""
+    if not hist:
+        return []
+    full_from = parse_time(hist[-1][0]) - dt.timedelta(hours=HISTORY_FULL_HOURS)
+    old, recent = {}, []
+    for p in hist:
+        t = parse_time(p[0])
+        if t >= full_from:
+            recent.append(p)
+        else:
+            old[int(t.timestamp() // (HISTORY_BUCKET_HOURS * 3600))] = p  # 同一時段只留最後一筆
+    return (list(old.values()) + recent)[-HISTORY_MAX:]
+
+
 def build(devs, prev, now):
     prev_by_id = {str(d["id"]): d for d in prev.get("devices", [])}
     cutoff = now - dt.timedelta(days=HISTORY_DAYS)
@@ -190,7 +212,7 @@ def build(devs, prev, now):
             hist.append([iso(rep), bat])
         # 依時間排好：Jamf 偶爾會把「回報時間」倒回比較舊的一筆，不排序的話最新一筆會算錯
         uniq = {p[0]: p for p in hist if parse_time(p[0]) and parse_time(p[0]) >= cutoff}  # 同一時間只留一筆
-        hist = sorted(uniq.values(), key=lambda p: parse_time(p[0]))[-HISTORY_MAX:]
+        hist = thin_history(sorted(uniq.values(), key=lambda p: parse_time(p[0])))
 
         flags = []
         night_of = None  # 「半夜沒充飽」是哪一晚（台灣日期），每晚各提醒一次
@@ -284,8 +306,9 @@ def notify(devices, prev, now):
             fresh.append(d)
     if hook and fresh:
         reason = {"critical": "電量危險", "night": "半夜沒充飽", "persist": "連續低電量"}
-        lines = [f"🔋 *平板電量警示*（{now.astimezone(TPE):%m/%d %H:%M}）新發現 {len(fresh)} 台需要檢查充電線："]
-        for d in sorted(fresh, key=lambda d: (d["cart"], d["slot"] or 0))[:30]:
+        batch = sorted(fresh, key=lambda d: (d["cart"], d["slot"] or 0))[:30]
+        lines = [f"🔋 *平板電量警示*（{now.astimezone(TPE):%m/%d %H:%M}）本次列出 {len(batch)} 台需要檢查的平板："]
+        for d in batch:
             tags = "、".join(reason[f] for f in d["flags"] if f in reason)
             lines.append(f"• {d['cartLabel']} {d['slot'] or ''} 號（{d['name']}）{d['battery']}%｜{tags}")
         site = os.environ.get("SITE_URL")
@@ -295,13 +318,27 @@ def notify(devices, prev, now):
             req = urllib.request.Request(hook, method="POST", data=json.dumps({"text": chr(10).join(lines)}).encode(),
                                          headers={"Content-Type": "application/json; charset=UTF-8"})
             urllib.request.urlopen(req, timeout=20).read()
-            for d in fresh:  # 推播成功才記「已通知」，失敗下次會再推
+            for d in batch:  # 只記實際列出的平板；其餘留待下一輪推播
                 known[d["id"]] = known.get(d["id"], set()) | alert_tags(d)
-            log(f"已推播 {len(fresh)} 台")
+            log(f"已推播 {len(batch)} 台，另有 {len(fresh) - len(batch)} 台待下次推播")
         except Exception as e:  # 推播失敗不影響後台更新
             log("推播失敗：", type(e).__name__)
     # 只保留還有問題標記的平板，避免紀錄無限長大
     return {k: ",".join(sorted(v)) for k, v in known.items() if v}
+
+
+def load_previous(path):
+    """讀取並檢查上一輪資料；損壞或缺失時停止，避免以空資料覆蓋歷史。"""
+    with open(path, encoding="utf-8") as f:
+        prev = json.load(f)
+    if not isinstance(prev, dict) or not parse_time(prev.get("generatedAt")):
+        raise ValueError("上一輪資料缺少有效的產生時間")
+    devices, alerted = prev.get("devices"), prev.get("alerted")
+    if not isinstance(devices, list) or not isinstance(alerted, dict):
+        raise ValueError("上一輪資料缺少裝置清單或通知狀態")
+    if any(not isinstance(d, dict) or "id" not in d or not isinstance(d.get("history"), list) for d in devices):
+        raise ValueError("上一輪裝置紀錄格式不正確")
+    return prev
 
 
 def main():
@@ -312,9 +349,9 @@ def main():
     a = ap.parse_args()
     load_config(a.config)
     try:
-        prev = json.load(open(a.prev, encoding="utf-8"))
-    except Exception:
-        prev = {}
+        prev = load_previous(a.prev)
+    except (OSError, ValueError, TypeError) as e:
+        raise SystemExit(f"無法使用上一輪資料，為保護紀錄已停止更新：{e}") from e
     now = dt.datetime.now(UTC)
     jamf = Jamf(os.environ["JAMF_URL"])
     try:
@@ -343,9 +380,11 @@ def main():
     data = {
         "generatedAt": iso(now),
         "school": CFG.get("school", {}),
-        "thresholds": {"low": LOW, "critical": CRITICAL, "nightFull": NIGHT_FULL, "staleHours": STALE_HOURS,
+        "thresholds": {"low": LOW, "critical": CRITICAL, "nightFull": NIGHT_FULL, "staleHours": STALE_HOURS, "softStaleHours": SOFT_STALE_HOURS,
                        "nightStart": "%02d:%02d" % NIGHT_START, "nightEnd": "%02d:%02d" % NIGHT_END},
         "carts": [label for _, label, _ in CARTS] + [OTHER],
+        # 詳情窗「到 Jamf 排查」按鈕用：只放主機網址（登入仍需網管自己輸入帳密），不放任何帳密
+        "jamfUrl": (CFG.get("jamfConsoleUrl") or os.environ.get("JAMF_URL") or "").rstrip("/"),
         "summary": summarize(devices),
         "devices": devices,
         "alerted": notify(devices, prev, now),
